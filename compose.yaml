@@ -1,0 +1,57 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: onboarding
+      POSTGRES_USER: onboarding
+      POSTGRES_PASSWORD: onboarding
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U onboarding -d onboarding"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql://onboarding:onboarding@db:5432/onboarding
+      TOKEN_SECRET: onboarding-local-token-secret
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: onboarding
+      S3_SECRET_KEY: onboarding-files
+      S3_BUCKET: onboarding-files
+    ports:
+      - "8001:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: onboarding
+      MINIO_ROOT_PASSWORD: onboarding-files
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      - minio
+    entrypoint: /bin/sh
+    command: -c "until mc alias set local http://minio:9000 onboarding onboarding-files; do sleep 1; done; mc mb --ignore-existing local/onboarding-files"
+
+volumes:
+  postgres_data:
+  minio_data:
