@@ -21,6 +21,7 @@ from psycopg import connect
 
 bearer = HTTPBearer()
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+DEFAULT_DATA_REQUEST_MESSAGE = "{saudacao}! Tudo bem? Para concluirmos o onboarding da {empresa}, precisamos destas informações:\n\n{dados}\n\nAssim que puder, por favor nos envie para darmos continuidade. Caso tenha alguma dúvida, é só nos chamar! Obrigado!"
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173"],
@@ -39,6 +40,7 @@ class ClientRequest(BaseModel):
     name: str = Field(max_length=254)
     address: str = Field(max_length=500)
     color: str = "#ffaa00"
+    template_id: str = "default-onboarding"
 
     @field_validator("cnpj")
     @classmethod
@@ -68,6 +70,15 @@ class ChecklistRequest(BaseModel):
     items: list[dict] = Field(default_factory=list)
 
 
+class TemplateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=100)
+    items: list[dict] = Field(default_factory=list)
+
+
+class SettingRequest(BaseModel):
+    value: str = Field(min_length=1, max_length=4000)
+
+
 def create_token(email):
     payload = base64.urlsafe_b64encode(json.dumps({"email": email, "exp": int(time.time()) + 28800}).encode()).rstrip(b"=")
     signature = hmac.new(TOKEN_SECRET.encode(), payload, hashlib.sha256).hexdigest()
@@ -89,10 +100,16 @@ def require_auth(credentials: HTTPAuthorizationCredentials = Depends(bearer)):
 def sqlite_connection():
     connection = sqlite3.connect(DATABASE_URL.removeprefix("sqlite:///"))
     connection.execute("CREATE TABLE IF NOT EXISTS users (email TEXT PRIMARY KEY, password_hash TEXT NOT NULL)")
-    connection.execute("CREATE TABLE IF NOT EXISTS clients (cnpj TEXT PRIMARY KEY, name TEXT NOT NULL, address TEXT NOT NULL, color TEXT NOT NULL DEFAULT '#ffaa00')")
+    connection.execute("CREATE TABLE IF NOT EXISTS clients (cnpj TEXT PRIMARY KEY, name TEXT NOT NULL, address TEXT NOT NULL, color TEXT NOT NULL DEFAULT '#ffaa00', template_id TEXT NOT NULL DEFAULT 'default-onboarding')")
     columns = {row[1] for row in connection.execute("PRAGMA table_info(clients)")}
     if "color" not in columns:
         connection.execute("ALTER TABLE clients ADD COLUMN color TEXT NOT NULL DEFAULT '#ffaa00'")
+    if "template_id" not in columns:
+        connection.execute("ALTER TABLE clients ADD COLUMN template_id TEXT NOT NULL DEFAULT 'default-onboarding'")
+    connection.execute("CREATE TABLE IF NOT EXISTS templates (id TEXT PRIMARY KEY, title TEXT NOT NULL, items TEXT NOT NULL)")
+    connection.execute("INSERT OR IGNORE INTO templates VALUES (?, ?, ?)", ("default-onboarding", "Onboarding padrão", json.dumps(default_items())))
+    connection.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    connection.execute("INSERT OR IGNORE INTO settings VALUES (?, ?)", ("data-request-message", DEFAULT_DATA_REQUEST_MESSAGE))
     connection.execute("CREATE TABLE IF NOT EXISTS checklists (id TEXT PRIMARY KEY, client_cnpj TEXT NOT NULL, title TEXT NOT NULL, items TEXT NOT NULL)")
     connection.execute("CREATE TABLE IF NOT EXISTS checklist_files (id TEXT PRIMARY KEY, checklist_id TEXT NOT NULL, name TEXT NOT NULL, object_key TEXT NOT NULL, content_type TEXT, field_key TEXT)")
     columns = {row[1] for row in connection.execute("PRAGMA table_info(checklist_files)")}
@@ -107,8 +124,13 @@ def sqlite_connection():
 
 
 def ensure_clients_table(cursor):
-    cursor.execute("CREATE TABLE IF NOT EXISTS clients (cnpj TEXT PRIMARY KEY, name TEXT NOT NULL, address TEXT NOT NULL, color TEXT NOT NULL DEFAULT '#ffaa00')")
+    cursor.execute("CREATE TABLE IF NOT EXISTS clients (cnpj TEXT PRIMARY KEY, name TEXT NOT NULL, address TEXT NOT NULL, color TEXT NOT NULL DEFAULT '#ffaa00', template_id TEXT NOT NULL DEFAULT 'default-onboarding')")
     cursor.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS color TEXT NOT NULL DEFAULT '#ffaa00'")
+    cursor.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS template_id TEXT NOT NULL DEFAULT 'default-onboarding'")
+    cursor.execute("CREATE TABLE IF NOT EXISTS templates (id TEXT PRIMARY KEY, title TEXT NOT NULL, items TEXT NOT NULL)")
+    cursor.execute("INSERT INTO templates VALUES (%s, %s, %s) ON CONFLICT (id) DO NOTHING", ("default-onboarding", "Onboarding padrão", json.dumps(default_items())))
+    cursor.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    cursor.execute("INSERT INTO settings VALUES (%s, %s) ON CONFLICT (key) DO NOTHING", ("data-request-message", DEFAULT_DATA_REQUEST_MESSAGE))
     cursor.execute("CREATE TABLE IF NOT EXISTS checklists (id TEXT PRIMARY KEY, client_cnpj TEXT NOT NULL, title TEXT NOT NULL, items TEXT NOT NULL)")
     cursor.execute("CREATE TABLE IF NOT EXISTS checklist_files (id TEXT PRIMARY KEY, checklist_id TEXT NOT NULL, name TEXT NOT NULL, object_key TEXT NOT NULL, content_type TEXT, field_key TEXT)")
     cursor.execute("ALTER TABLE checklist_files ADD COLUMN IF NOT EXISTS field_key TEXT")
@@ -137,6 +159,93 @@ def dashboard(_: str = Depends(require_auth)):
     return {"clients": clients, "checklists": checklists, "files": files}
 
 
+@app.get("/settings/data-request-message")
+def get_data_request_message(_: str = Depends(require_auth)):
+    if DATABASE_URL.startswith("sqlite:///"):
+        with sqlite_connection() as connection:
+            row = connection.execute("SELECT value FROM settings WHERE key = ?", ("data-request-message",)).fetchone()
+    else:
+        with connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+            ensure_clients_table(cursor)
+            cursor.execute("SELECT value FROM settings WHERE key = %s", ("data-request-message",))
+            row = cursor.fetchone()
+    return {"value": row[0] if row else DEFAULT_DATA_REQUEST_MESSAGE}
+
+
+@app.put("/settings/data-request-message")
+def update_data_request_message(setting: SettingRequest, _: str = Depends(require_auth)):
+    if DATABASE_URL.startswith("sqlite:///"):
+        with sqlite_connection() as connection:
+            connection.execute("INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", ("data-request-message", setting.value.strip()))
+    else:
+        with connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+            ensure_clients_table(cursor)
+            cursor.execute("INSERT INTO settings VALUES (%s, %s) ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value", ("data-request-message", setting.value.strip()))
+    return {"value": setting.value.strip()}
+
+
+@app.get("/templates")
+def list_templates(_: str = Depends(require_auth)):
+    if DATABASE_URL.startswith("sqlite:///"):
+        with sqlite_connection() as connection:
+            rows = connection.execute("SELECT id, title, items FROM templates ORDER BY id != 'default-onboarding', title").fetchall()
+    else:
+        with connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+            ensure_clients_table(cursor)
+            cursor.execute("SELECT id, title, items FROM templates ORDER BY id != 'default-onboarding', title")
+            rows = cursor.fetchall()
+    return [{"id": row[0], "title": row[1], "items": json.loads(row[2])} for row in rows]
+
+
+@app.post("/templates", status_code=status.HTTP_201_CREATED)
+def create_template(template: TemplateRequest, _: str = Depends(require_auth)):
+    template_id = str(uuid4())
+    items = template.items or default_items()
+    values = (template_id, template.title.strip(), json.dumps(items))
+    if DATABASE_URL.startswith("sqlite:///"):
+        with sqlite_connection() as connection:
+            connection.execute("INSERT INTO templates VALUES (?, ?, ?)", values)
+    else:
+        with connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+            ensure_clients_table(cursor)
+            cursor.execute("INSERT INTO templates VALUES (%s, %s, %s)", values)
+    return {"id": template_id, "title": template.title.strip(), "items": items}
+
+
+@app.put("/templates/{template_id}")
+def update_template(template_id: str, template: TemplateRequest, _: str = Depends(require_auth)):
+    values = (template.title.strip(), json.dumps(template.items), template_id)
+    if DATABASE_URL.startswith("sqlite:///"):
+        with sqlite_connection() as connection:
+            updated = connection.execute("UPDATE templates SET title = ?, items = ? WHERE id = ?", values).rowcount
+    else:
+        with connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+            ensure_clients_table(cursor)
+            cursor.execute("UPDATE templates SET title = %s, items = %s WHERE id = %s", values)
+            updated = cursor.rowcount
+    if not updated:
+        raise HTTPException(status_code=404, detail="Template não encontrado")
+    return {"id": template_id, "title": template.title.strip(), "items": template.items}
+
+
+@app.delete("/templates/{template_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_template(template_id: str, _: str = Depends(require_auth)):
+    if template_id == "default-onboarding":
+        raise HTTPException(status_code=400, detail="O template padrão não pode ser excluído")
+    if DATABASE_URL.startswith("sqlite:///"):
+        with sqlite_connection() as connection:
+            connection.execute("UPDATE clients SET template_id = 'default-onboarding' WHERE template_id = ?", (template_id,))
+            deleted = connection.execute("DELETE FROM templates WHERE id = ?", (template_id,)).rowcount
+    else:
+        with connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+            ensure_clients_table(cursor)
+            cursor.execute("UPDATE clients SET template_id = 'default-onboarding' WHERE template_id = %s", (template_id,))
+            cursor.execute("DELETE FROM templates WHERE id = %s", (template_id,))
+            deleted = cursor.rowcount
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Template não encontrado")
+
+
 @app.post("/login")
 def login(credentials: LoginRequest):
     if DATABASE_URL.startswith("sqlite:///"):
@@ -159,31 +268,41 @@ def login(credentials: LoginRequest):
 def list_clients(_: str = Depends(require_auth)):
     if DATABASE_URL.startswith("sqlite:///"):
         with sqlite_connection() as connection:
-            rows = connection.execute("SELECT cnpj, name, address, color FROM clients ORDER BY name").fetchall()
-        return [{"cnpj": row[0], "name": row[1], "address": row[2], "color": row[3]} for row in rows]
+            rows = connection.execute("SELECT cnpj, name, address, color, template_id FROM clients ORDER BY name").fetchall()
+        return [{"cnpj": row[0], "name": row[1], "address": row[2], "color": row[3], "template_id": row[4]} for row in rows]
     with connect(DATABASE_URL) as connection, connection.cursor() as cursor:
         ensure_clients_table(cursor)
-        cursor.execute("SELECT cnpj, name, address, color FROM clients ORDER BY name")
-        return [{"cnpj": row[0], "name": row[1], "address": row[2], "color": row[3]} for row in cursor.fetchall()]
+        cursor.execute("SELECT cnpj, name, address, color, template_id FROM clients ORDER BY name")
+        return [{"cnpj": row[0], "name": row[1], "address": row[2], "color": row[3], "template_id": row[4]} for row in cursor.fetchall()]
 
 
 @app.post("/clients", status_code=status.HTTP_201_CREATED)
 def save_client(client: ClientRequest, _: str = Depends(require_auth)):
     if DATABASE_URL.startswith("sqlite:///"):
         with sqlite_connection() as connection:
+            template = connection.execute("SELECT items FROM templates WHERE id = ?", (client.template_id,)).fetchone()
+    else:
+        with connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+            ensure_clients_table(cursor)
+            cursor.execute("SELECT items FROM templates WHERE id = %s", (client.template_id,))
+            template = cursor.fetchone()
+    if not template:
+        raise HTTPException(status_code=422, detail="Template não encontrado")
+    if DATABASE_URL.startswith("sqlite:///"):
+        with sqlite_connection() as connection:
             connection.execute(
-                "INSERT INTO clients VALUES (?, ?, ?, ?) ON CONFLICT(cnpj) DO UPDATE SET name = excluded.name, address = excluded.address, color = excluded.color",
-                (client.cnpj, client.name, client.address, client.color),
+                "INSERT INTO clients VALUES (?, ?, ?, ?, ?) ON CONFLICT(cnpj) DO UPDATE SET name = excluded.name, address = excluded.address, color = excluded.color, template_id = excluded.template_id",
+                (client.cnpj, client.name, client.address, client.color, client.template_id),
             )
         return client
     with connect(DATABASE_URL) as connection, connection.cursor() as cursor:
         ensure_clients_table(cursor)
         cursor.execute(
-            "INSERT INTO clients VALUES (%s, %s, %s, %s) ON CONFLICT(cnpj) DO UPDATE SET name = EXCLUDED.name, address = EXCLUDED.address, color = EXCLUDED.color",
-            (client.cnpj, client.name, client.address, client.color),
+            "INSERT INTO clients VALUES (%s, %s, %s, %s, %s) ON CONFLICT(cnpj) DO UPDATE SET name = EXCLUDED.name, address = EXCLUDED.address, color = EXCLUDED.color, template_id = EXCLUDED.template_id",
+            (client.cnpj, client.name, client.address, client.color, client.template_id),
         )
     checklist_id = str(uuid4())
-    values = (checklist_id, client.cnpj, "Onboarding", json.dumps(default_items()))
+    values = (checklist_id, client.cnpj, "Onboarding", template[0])
     if DATABASE_URL.startswith("sqlite:///"):
         with sqlite_connection() as connection:
             connection.execute("INSERT INTO checklists SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM checklists WHERE client_cnpj = ?)", (*values, client.cnpj))
