@@ -38,6 +38,7 @@ class ClientRequest(BaseModel):
     cnpj: str = Field(max_length=18)
     name: str = Field(max_length=254)
     address: str = Field(max_length=500)
+    color: str = "#ffaa00"
 
     @field_validator("cnpj")
     @classmethod
@@ -53,6 +54,13 @@ class ClientRequest(BaseModel):
         if not value.strip():
             raise ValueError("Campo obrigatório")
         return value.strip()
+
+    @field_validator("color")
+    @classmethod
+    def valid_color(cls, value):
+        if not value.startswith("#") or len(value) != 7:
+            raise ValueError("Cor invÃ¡lida")
+        return value
 
 
 class ChecklistRequest(BaseModel):
@@ -81,7 +89,10 @@ def require_auth(credentials: HTTPAuthorizationCredentials = Depends(bearer)):
 def sqlite_connection():
     connection = sqlite3.connect(DATABASE_URL.removeprefix("sqlite:///"))
     connection.execute("CREATE TABLE IF NOT EXISTS users (email TEXT PRIMARY KEY, password_hash TEXT NOT NULL)")
-    connection.execute("CREATE TABLE IF NOT EXISTS clients (cnpj TEXT PRIMARY KEY, name TEXT NOT NULL, address TEXT NOT NULL)")
+    connection.execute("CREATE TABLE IF NOT EXISTS clients (cnpj TEXT PRIMARY KEY, name TEXT NOT NULL, address TEXT NOT NULL, color TEXT NOT NULL DEFAULT '#ffaa00')")
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(clients)")}
+    if "color" not in columns:
+        connection.execute("ALTER TABLE clients ADD COLUMN color TEXT NOT NULL DEFAULT '#ffaa00'")
     connection.execute("CREATE TABLE IF NOT EXISTS checklists (id TEXT PRIMARY KEY, client_cnpj TEXT NOT NULL, title TEXT NOT NULL, items TEXT NOT NULL)")
     connection.execute("CREATE TABLE IF NOT EXISTS checklist_files (id TEXT PRIMARY KEY, checklist_id TEXT NOT NULL, name TEXT NOT NULL, object_key TEXT NOT NULL, content_type TEXT, field_key TEXT)")
     columns = {row[1] for row in connection.execute("PRAGMA table_info(checklist_files)")}
@@ -96,7 +107,8 @@ def sqlite_connection():
 
 
 def ensure_clients_table(cursor):
-    cursor.execute("CREATE TABLE IF NOT EXISTS clients (cnpj TEXT PRIMARY KEY, name TEXT NOT NULL, address TEXT NOT NULL)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS clients (cnpj TEXT PRIMARY KEY, name TEXT NOT NULL, address TEXT NOT NULL, color TEXT NOT NULL DEFAULT '#ffaa00')")
+    cursor.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS color TEXT NOT NULL DEFAULT '#ffaa00'")
     cursor.execute("CREATE TABLE IF NOT EXISTS checklists (id TEXT PRIMARY KEY, client_cnpj TEXT NOT NULL, title TEXT NOT NULL, items TEXT NOT NULL)")
     cursor.execute("CREATE TABLE IF NOT EXISTS checklist_files (id TEXT PRIMARY KEY, checklist_id TEXT NOT NULL, name TEXT NOT NULL, object_key TEXT NOT NULL, content_type TEXT, field_key TEXT)")
     cursor.execute("ALTER TABLE checklist_files ADD COLUMN IF NOT EXISTS field_key TEXT")
@@ -111,6 +123,18 @@ def health(_: str = Depends(require_auth)):
     with connect(DATABASE_URL) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT 1")
     return {"status": "ok"}
+
+
+@app.get("/dashboard")
+def dashboard(_: str = Depends(require_auth)):
+    if DATABASE_URL.startswith("sqlite:///"):
+        with sqlite_connection() as connection:
+            return {"clients": connection.execute("SELECT COUNT(*) FROM clients").fetchone()[0], "checklists": connection.execute("SELECT COUNT(*) FROM checklists").fetchone()[0], "files": connection.execute("SELECT COUNT(*) FROM checklist_files").fetchone()[0]}
+    with connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+        ensure_clients_table(cursor)
+        cursor.execute("SELECT (SELECT COUNT(*) FROM clients), (SELECT COUNT(*) FROM checklists), (SELECT COUNT(*) FROM checklist_files)")
+        clients, checklists, files = cursor.fetchone()
+    return {"clients": clients, "checklists": checklists, "files": files}
 
 
 @app.post("/login")
@@ -135,12 +159,12 @@ def login(credentials: LoginRequest):
 def list_clients(_: str = Depends(require_auth)):
     if DATABASE_URL.startswith("sqlite:///"):
         with sqlite_connection() as connection:
-            rows = connection.execute("SELECT cnpj, name, address FROM clients ORDER BY name").fetchall()
-        return [{"cnpj": row[0], "name": row[1], "address": row[2]} for row in rows]
+            rows = connection.execute("SELECT cnpj, name, address, color FROM clients ORDER BY name").fetchall()
+        return [{"cnpj": row[0], "name": row[1], "address": row[2], "color": row[3]} for row in rows]
     with connect(DATABASE_URL) as connection, connection.cursor() as cursor:
         ensure_clients_table(cursor)
-        cursor.execute("SELECT cnpj, name, address FROM clients ORDER BY name")
-        return [{"cnpj": row[0], "name": row[1], "address": row[2]} for row in cursor.fetchall()]
+        cursor.execute("SELECT cnpj, name, address, color FROM clients ORDER BY name")
+        return [{"cnpj": row[0], "name": row[1], "address": row[2], "color": row[3]} for row in cursor.fetchall()]
 
 
 @app.post("/clients", status_code=status.HTTP_201_CREATED)
@@ -148,15 +172,15 @@ def save_client(client: ClientRequest, _: str = Depends(require_auth)):
     if DATABASE_URL.startswith("sqlite:///"):
         with sqlite_connection() as connection:
             connection.execute(
-                "INSERT INTO clients VALUES (?, ?, ?) ON CONFLICT(cnpj) DO UPDATE SET name = excluded.name, address = excluded.address",
-                (client.cnpj, client.name, client.address),
+                "INSERT INTO clients VALUES (?, ?, ?, ?) ON CONFLICT(cnpj) DO UPDATE SET name = excluded.name, address = excluded.address, color = excluded.color",
+                (client.cnpj, client.name, client.address, client.color),
             )
         return client
     with connect(DATABASE_URL) as connection, connection.cursor() as cursor:
         ensure_clients_table(cursor)
         cursor.execute(
-            "INSERT INTO clients VALUES (%s, %s, %s) ON CONFLICT(cnpj) DO UPDATE SET name = EXCLUDED.name, address = EXCLUDED.address",
-            (client.cnpj, client.name, client.address),
+            "INSERT INTO clients VALUES (%s, %s, %s, %s) ON CONFLICT(cnpj) DO UPDATE SET name = EXCLUDED.name, address = EXCLUDED.address, color = EXCLUDED.color",
+            (client.cnpj, client.name, client.address, client.color),
         )
     checklist_id = str(uuid4())
     values = (checklist_id, client.cnpj, "Onboarding", json.dumps(default_items()))

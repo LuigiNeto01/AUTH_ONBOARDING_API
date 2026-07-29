@@ -8,7 +8,8 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS clients (
     cnpj TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    address TEXT NOT NULL
+    address TEXT NOT NULL,
+    color TEXT NOT NULL DEFAULT '#ffaa00'
 );
 
 CREATE TABLE IF NOT EXISTS checklists (
